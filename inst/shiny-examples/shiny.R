@@ -23,6 +23,126 @@ bf_bic <- function(Fval, df1, df2, repeated=FALSE, report.as="BF10") {
   }
 }
 
+# Power functions -------------------------------------------------------------
+# optimal_alpha() and optimal_sample() evaluate the power function they are given
+# as R code. The app is public, so it never passes on text from a visitor: the
+# visitor picks a test from this list and enters numbers, and the server checks
+# both before it fills in the template.
+power_tests <- list(
+  two.sample = list(
+    label = "Independent t-test",
+    effect = "Effect size (Cohen's d)",
+    template = "pwr::pwr.t.test(d = %s, n = %s, sig.level = x, type = 'two.sample', alternative = '%s')$power"
+  ),
+  paired = list(
+    label = "Paired t-test",
+    effect = "Effect size (Cohen's dz)",
+    template = "pwr::pwr.t.test(d = %s, n = %s, sig.level = x, type = 'paired', alternative = '%s')$power"
+  ),
+  one.sample = list(
+    label = "One-sample t-test",
+    effect = "Effect size (Cohen's d)",
+    template = "pwr::pwr.t.test(d = %s, n = %s, sig.level = x, type = 'one.sample', alternative = '%s')$power"
+  ),
+  anova = list(
+    label = "One-way ANOVA",
+    effect = "Effect size (Cohen's f)",
+    template = "pwr::pwr.anova.test(f = %s, n = %s, k = %s, sig.level = x)$power"
+  ),
+  equivalence = list(
+    label = "Equivalence test (two independent groups)",
+    effect = "Equivalence bound (Cohen's d, used as -d and d)",
+    template = "(function(alpha, d, n) max(0, 2 * pnorm(d * sqrt(n / 2) - qnorm(1 - alpha)) - 1))(d = %s, n = %s, alpha = x)"
+  )
+)
+
+power_test_choices <- stats::setNames(names(power_tests), vapply(power_tests, `[[`, "", "label"))
+
+is_number <- function(x, min, max) {
+  is.numeric(x) && length(x) == 1 && is.finite(x) && x >= min && x <= max
+}
+
+is_choice <- function(x, choices) {
+  is.character(x) && length(x) == 1 && x %in% choices
+}
+
+# Returns the power function as text. n = NULL leaves the sample size open, for optimal_sample().
+build_power_function <- function(test, effect, n = NULL, alternative = "two.sided", k = 2) {
+  validate(
+    need(is_choice(test, names(power_tests)), "Choose a test from the list."),
+    need(is_number(effect, 0.001, 10), "The effect size must be a number between 0.001 and 10."),
+    need(is.null(n) || is_number(n, 2, 1e5), "The sample size must be a number between 2 and 100000.")
+  )
+  number <- function(x) format(x, digits = 15, scientific = FALSE, trim = TRUE)
+  template <- power_tests[[test]]$template
+  n_text <- if (is.null(n)) "sample_n" else number(n)
+  if (test == "anova") {
+    validate(need(is_number(k, 2, 100) && k == round(k), "The number of groups must be a whole number between 2 and 100."))
+    sprintf(template, number(effect), n_text, number(k))
+  } else if (test == "equivalence") {
+    sprintf(template, number(effect), n_text)
+  } else {
+    validate(need(is_choice(alternative, c("two.sided", "greater")), "Choose a one-sided or two-sided test."))
+    sprintf(template, number(effect), n_text, alternative)
+  }
+}
+
+check_error_inputs <- function(error, costT1T2, priorH1H0) {
+  validate(
+    need(is_choice(error, c("balance", "minimize")), "Choose to balance or minimize error rates."),
+    need(is_number(costT1T2, 1e-6, 1e6), "The relative cost must be a number larger than 0."),
+    need(is_number(priorH1H0, 1e-6, 1e6), "The prior odds must be a number larger than 0.")
+  )
+}
+
+# Runs a calculation, and shows a message when an input is not valid or the calculation fails.
+try_calculation <- function(expr) {
+  # The package functions print their plot; without a device R would try to write Rplots.pdf on the server.
+  grDevices::pdf(file = NULL)
+  device <- grDevices::dev.cur()
+  on.exit(grDevices::dev.off(device))
+  tryCatch(expr,
+    shiny.silent.error = function(e) {
+      showNotification(conditionMessage(e), type = "error")
+      NULL
+    },
+    error = function(e) {
+      showNotification("This calculation did not work for these settings.", type = "error")
+      NULL
+    })
+}
+
+# Inputs that describe the test; suffix is "" for the first tab and "2" for the second.
+power_inputs <- function(suffix, with_n) {
+  test_id <- paste0("test", suffix)
+  tagList(
+    selectInput(test_id, "Statistical test:", power_test_choices),
+    lapply(names(power_tests), function(test) {
+      conditionalPanel(sprintf("input.%s == '%s'", test_id, test), helpText(power_tests[[test]]$effect))
+    }),
+    numericInput(paste0("effect", suffix), "Effect size or equivalence bound:", 0.5, min = 0.001, max = 10, step = 0.05),
+    if (with_n) numericInput("n", "Sample size (per group, or number of pairs):", 64, min = 2, max = 1e5),
+    conditionalPanel(
+      sprintf("input.%s == 'anova'", test_id),
+      numericInput(paste0("groups", suffix), "Number of groups:", 2, min = 2, max = 100, step = 1)
+    ),
+    conditionalPanel(
+      sprintf("['two.sample', 'paired', 'one.sample'].indexOf(input.%s) >= 0", test_id),
+      selectInput(paste0("alternative", suffix), "One-sided or two-sided?:",
+                  c("two-sided" = "two.sided", "one-sided" = "greater"))
+    )
+  )
+}
+
+power_explanation <- function() {
+  tagList(
+    "Choose the statistical test you plan to use, and enter the effect size and the sample size. The sample size is the number of participants in each group, or the number of pairs in a paired t-test. For equivalence tests, power is calculated for a true effect of 0, using a normal approximation.", tags$br(), tags$br(),
+    "To use another power function, such as one you have programmed yourself or one for a factorial design, use the ",
+    a("JustifyAlpha R package", href = "https://github.com/Lakens/JustifyAlpha"),
+    " on your own computer. The functions optimal_alpha() and optimal_sample() accept any power function. The vignette gives examples."
+  )
+}
+
 ui <- dashboardPage(
   dashboardHeader(title = "Justify Your Alpha"),
   dashboardSidebar(
@@ -55,7 +175,7 @@ ui <- dashboardPage(
                   numericInput("priorH1H0", "Prior Odds of H1 compared to H0:", 1, min = 0),
                   textOutput("outH1H0"),
                   br(),
-                  textAreaInput("power_function", "Power function:", "pwr::pwr.t.test(d = 0.5, n = 64, sig.level = x, type = 'two.sample', alternative = 'two.sided')$power", width = '400px', height = '200px'),
+                  power_inputs("", with_n = TRUE),
                   actionButton("power_start", "Calculate")
                 ),
                 infoBoxOutput("alpha1Box"),
@@ -69,11 +189,7 @@ ui <- dashboardPage(
                 box(title = "Power functions",
                     status = "info",
                     solidHeader = TRUE, collapsible = TRUE,
-                    "The trickiest thing of using this Shiny app is entering the correct power function. You can provide an analytic power function, either programmed yourself, or from an existing package loading on the server. Then, make sure the alpha value is not set, but specified as x, and that the function itself returns a single value, the power of the test. Finally, if you use existing power functions the shiny app needs to know which package this function is from, and thus the call to the function needs to be precended by the package and '::', so 'pwr::' or 'TOSTER::'. Some examples that work are provided below.", tags$br(), tags$br(),
-                    "pwr::pwr.anova.test(n = 100, k = 2, f = 0.171875, sig.level = x)$power", tags$br(), tags$br(),
-                    "TOSTER::powerTOSTtwo(alpha=x, N=200, low_eqbound_d=-0.4, high_eqbound_d=0.4)", tags$br(), tags$br(),
-                    "For a more challenging power function, we can use the Superpower package by Daniel Lakens and Aaron Caldwell. The power function in the ANOVAexact function is based on a simulation, which takes a while to perform. The optimization function used in this Shiny app needs to perform the power calculation multiple times. Thus, the result takes a minutes to calculate. Press calculate, and check the results 5 to 10 minutes later. Furthermore, the output of the ANOVA_exact function prints power as 80%, not 0.8, and thus we actually have to divide the power value by 100 for the Shiny app to return the correct results. Nevertheless, it works if you are very patient.", tags$br(), tags$br(),
-                    "Superpower::ANOVA_exact( (Superpower::ANOVA_design(design = '2b', n = 64, mu = c(0, 0.5), sd = 1, plot = FALSE)), alpha_level = x, verbose = FALSE)$main_results$power/100"
+                    power_explanation()
                 )
               )
       ),
@@ -93,7 +209,7 @@ ui <- dashboardPage(
                   textOutput("outH1H02"),
                   br(),
                   numericInput("errorrate2", "Desired Weighted Combined Error Rate", 0.05, min = 0, max = 1),
-                  textAreaInput("power_function2", "Power function:", "pwr::pwr.t.test(d = 0.5, n = sample_n, sig.level = x, type = 'two.sample', alternative = 'two.sided')$power", width = '400px', height = '200px'),
+                  power_inputs("2", with_n = FALSE),
                   actionButton("power_start2", "Calculate")
                 ),
                 infoBoxOutput("alpha1Box2"),
@@ -110,9 +226,7 @@ ui <- dashboardPage(
                 box(title = "Power functions",
                     status = "info",
                     solidHeader = TRUE, collapsible = TRUE,
-                    "The trickiest thing of using this Shiny app is entering the correct power function. You can provide an analytic power function, either programmed yourself, or from an existing package loading on the server. Then, make sure the alpha value is not set, but specified as x, and that the sample is not set but specified as 'sample_n'. In additino, make sure that the function itself returns a single value, the power of the test. Finally, if you use existing power functions the shiny app needs to know which package this function is from, and thus the call to the function needs to be precended by the package and '::', so 'pwr::' or 'TOSTER::' or 'ANOVApower::'. Some examples that work are provided below.", tags$br(), tags$br(),
-                    "TOSTER::powerTOSTtwo(alpha=x, N=200, low_eqbound_d=-0.4, high_eqbound_d=0.4)", tags$br(), tags$br(),
-                    "pwr::pwr.anova.test(n = sample_n, k = 2, f = 0.171875, sig.level = x)$power", tags$br(), tags$br(),
+                    power_explanation()
                 )
               )
       ),
@@ -196,7 +310,7 @@ ui <- dashboardPage(
 
 
 
-server <- function(input, output) {
+server <- function(input, output, session) {
 
   output$outH1H0 <- renderText({
     paste("This means that H1 is ", input$priorH1H0, " times as likley as H0 and that the probability of H1 is ", round(input$priorH1H0/(input$priorH1H0+1), digits = 2), sep = "")
@@ -243,10 +357,14 @@ server <- function(input, output) {
 
   observeEvent(input$power_start, {
     error <- isolate(input$error)
-    power_function <- isolate(input$power_function)
     costT1T2 <- isolate(input$costT1T2)
     priorH1H0 <- isolate(input$priorH1H0)
-    res <- optimal_alpha(power_function, costT1T2, priorH1H0, error, printplot = T)
+    res <- try_calculation({
+      check_error_inputs(error, costT1T2, priorH1H0)
+      power_function <- build_power_function(input$test, input$effect, input$n, input$alternative, input$groups)
+      optimal_alpha(power_function, costT1T2, priorH1H0, error, printplot = T)
+    })
+    req(res)
 
     beta1 <- round(res$beta, digits = 4)
     alpha1 <- round(res$alpha, digits = 4)
@@ -260,21 +378,21 @@ server <- function(input, output) {
 
     output$alpha1Box <- renderInfoBox({
       infoBox(
-        "Alpha", alpha1,icon = icon("alpha"),
+        "Alpha", alpha1,icon = icon("percent"),
         color = "purple"
       )
     })
 
     output$beta1Box <- renderInfoBox({
       infoBox(
-        "Beta", beta1, icon = icon("beta"),
+        "Beta", beta1, icon = icon("percent"),
         color = "green"
       )
     })
 
     output$error1Box <- renderInfoBox({
       infoBox(
-        "Weighted Combined Error Rate", errorrate, icon = icon(""),
+        "Weighted Combined Error Rate", errorrate, icon = icon("percent"),
         color = "red"
       )
     })
@@ -289,10 +407,16 @@ server <- function(input, output) {
     isolate(input$power_start2)
     error2 <- isolate(input$error2)
     errorrate2 <- isolate(input$errorrate2)
-    power_function2 <- isolate(input$power_function2)
     costT1T22 <- isolate(input$costT1T22)
     priorH1H02 <- isolate(input$priorH1H02)
-    res2 <- optimal_sample(power_function2, errorrate2, costT1T22, priorH1H02, error2, printplot = T)
+    on.exit(removeModal())
+    res2 <- try_calculation({
+      check_error_inputs(error2, costT1T22, priorH1H02)
+      validate(need(is_number(errorrate2, 0.001, 0.5), "The error rate must be a number between 0.001 and 0.5."))
+      power_function2 <- build_power_function(input$test2, input$effect2, NULL, input$alternative2, input$groups2)
+      optimal_sample(power_function2, errorrate2, costT1T22, priorH1H02, error2, printplot = T)
+    })
+    req(res2)
     alpha2 <- round(res2$alpha, digits = 4)
     beta2 <- round(res2$beta, digits = 4)
     errorrates <- round(res2$errorrate, digits = 4)
@@ -300,28 +424,28 @@ server <- function(input, output) {
 
     output$alpha1Box2 <- renderInfoBox({
       infoBox(
-        "Alpha", alpha2,icon = icon("alpha"),
+        "Alpha", alpha2,icon = icon("percent"),
         color = "purple"
       )
     })
 
     output$beta1Box2 <- renderInfoBox({
       infoBox(
-        "Beta", beta2, icon = icon("beta"),
+        "Beta", beta2, icon = icon("percent"),
         color = "green"
       )
     })
 
     output$error1Box2 <- renderInfoBox({
       infoBox(
-        "Weighted Combined Error Rate", errorrates, icon = icon(""),
+        "Weighted Combined Error Rate", errorrates, icon = icon("percent"),
         color = "red"
       )
     })
 
     output$sampleBox2 <- renderInfoBox({
       infoBox(
-        "Sample Size", sample2, icon = icon(""),
+        "Sample Size", sample2, icon = icon("percent"),
         color = "yellow"
       )
     })
@@ -329,7 +453,6 @@ server <- function(input, output) {
     output$plot2 <- renderPlot({
       res2$plot
     })
-    removeModal()
   })
   # stats <- reactive({
 
@@ -346,7 +469,7 @@ server <- function(input, output) {
 
     infoBox(
       "Alpha", paste0(round(ttestEvidence(as.numeric(evidence), n1, n2, as.logical(one.sided), rscale = rscale)[[1]], digits = 3)),
-      icon = icon("alpha"),
+      icon = icon("percent"),
       color = "purple"
     )
   })
@@ -409,7 +532,7 @@ server <- function(input, output) {
 
     infoBox(
       "Alpha", paste0(round(ftestEvidence(evidence, df1, df2, paired)[[1]], digits = 3)),
-      icon = icon("alpha"),
+      icon = icon("percent"),
       color = "purple"
     )
   })
